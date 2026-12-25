@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>In een AI brein</title>
+<style>
+body{margin:0;background:#04060e;color:#dff;font:18px/1.5 sans-serif;padding:32px 20px 110px;max-width:640px;margin:auto}
+h1{color:#4ff}canvas{position:fixed;inset:0;display:none}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<h1>In een AI brein</h1>
+<p>Je staat midden in een klein neuraal netwerk en leert het jouw handgebaren. Open deze pagina op je Quest en druk op ENTER VR.</p>
+<ol>
+<li>Leg je controllers neer en zet handtracking aan.</li>
+<li>Tik met je wijsvinger op een knop, bijvoorbeeld LEER VUIST.</li>
+<li>Maak na het aftellen het gebaar en beweeg je hand rustig, 3 seconden lang.</li>
+<li>Doe dit voor alle drie de gebaren. Daarna raadt het brein live mee.</li>
+</ol>
+<p>Je handgegevens blijven in je bril en verdwijnen als je de pagina sluit. Maak je ruimte vrij en stop bij duizeligheid.</p>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+/* ---------- Het brein: een echt, klein neuraal netwerk ---------- */
+const NAMES = ['VUIST', 'WIJZEN', 'OPEN HAND'];
+const INPUTS = ['duim', 'wijsvinger', 'middelvinger', 'ringvinger', 'pink',
+  'duim tot wijs', 'wijs tot middel', 'middel tot ring', 'ring tot pink'];
+const SIZES = [9, 12, 8, 3];
+let W, B, VW, VB, acts, samples, loss, budget;
+
+function resetBrain() {
+  W = []; B = []; VW = []; VB = [];
+  for (let l = 0; l < 3; l++) {
+    const n = SIZES[l], m = SIZES[l + 1], s = Math.sqrt(6 / (n + m));
+    W.push(Float32Array.from({ length: n * m }, () => (Math.random() * 2 - 1) * s));
+    B.push(new Float32Array(m)); VW.push(new Float32Array(n * m)); VB.push(new Float32Array(m));
+  }
+  acts = SIZES.map(n => new Float32Array(n));
+  samples = NAMES.map(() => []); loss = null; budget = 0;
+}
+function forward(x) {
+  const a = [x];
+  for (let l = 0; l < 3; l++) {
+    const n = SIZES[l], m = SIZES[l + 1], out = new Float32Array(m);
+    for (let j = 0; j < m; j++) {
+      let s = B[l][j];
+      for (let i = 0; i < n; i++) s += a[l][i] * W[l][i * m + j];
+      out[j] = l < 2 ? Math.tanh(s) : s;
+    }
+    if (l === 2) {
+      const max = Math.max(...out); let sum = 0;
+      for (let j = 0; j < m; j++) sum += out[j] = Math.exp(out[j] - max);
+      for (let j = 0; j < m; j++) out[j] /= sum;
+    }
+    a.push(out);
+  }
+  return a;
+}
+// Een leerstap: kijk naar 16 voorbeelden, meet de fout, stel de verbindingen bij
+function trainStep(lr = 0.03, batch = 16) {
+  const known = samples.map((s, k) => k).filter(k => samples[k].length);
+  if (!known.length) return;
+  const gW = W.map(w => new Float32Array(w.length)), gB = B.map(b => new Float32Array(b.length));
+  let total = 0;
+  for (let b = 0; b < batch; b++) {
+    const k = known[b % known.length], set = samples[k];
+    const x = Float32Array.from(set[Math.floor(Math.random() * set.length)], v => v + (Math.random() - 0.5) * 0.1);
+    const a = forward(x);
+    total -= Math.log(a[3][k] + 1e-7);
+    let d = a[3].map((p, j) => p - (j === k ? 1 : 0));
+    for (let l = 2; l >= 0; l--) {
+      const n = SIZES[l], m = SIZES[l + 1], prev = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j < m; j++) { gW[l][i * m + j] += d[j] * a[l][i]; prev[i] += d[j] * W[l][i * m + j]; }
+        if (l) prev[i] *= 1 - a[l][i] * a[l][i];
+      }
+      for (let j = 0; j < m; j++) gB[l][j] += d[j];
+      d = prev;
+    }
+  }
+  for (let l = 0; l < 3; l++) {
+    for (let i = 0; i < W[l].length; i++) { VW[l][i] = 0.9 * VW[l][i] - lr * (gW[l][i] / batch + 1e-4 * W[l][i]); W[l][i] += VW[l][i]; }
+    for (let i = 0; i < B[l].length; i++) { VB[l][i] = 0.9 * VB[l][i] - lr * gB[l][i] / batch; B[l][i] += VB[l][i]; }
+  }
+  loss = loss === null ? total / batch : loss * 0.95 + total / batch * 0.05;
+}
+// 25 handpunten worden 9 getallen. Alleen afstanden, dus links, rechts en draaien maakt niet uit.
+const TIPS = [4, 9, 14, 19, 24];
+function features(p) {
+  const size = p[0].distanceTo(p[11]);
+  if (size < 0.02) return null;
+  const f = [p[4].distanceTo(p[21]) / size - 1];
+  for (let i = 1; i < 5; i++) f.push((p[TIPS[i]].distanceTo(p[0]) / size - 1.4) * 2);
+  for (let i = 0; i < 4; i++) f.push((p[TIPS[i]].distanceTo(p[TIPS[i + 1]]) / size - 0.4) * 2);
+  return Float32Array.from(f, v => THREE.MathUtils.clamp(v, -2, 2));
+}
+resetBrain();
+
+/* ---------- De wereld ---------- */
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x04060e);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.01, 60);
+camera.position.set(0, 1.6, 0.3);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.append(renderer.domElement,
+  VRButton.createButton(renderer, { optionalFeatures: ['local-floor', 'hand-tracking'] }));
+
+const CYAN = new THREE.Color(0x22e6ff), ORANGE = new THREE.Color(0xff7a1a), WHITE = new THREE.Color(0xffffff);
+const m4 = new THREE.Matrix4(), q0 = new THREE.Quaternion(), v = new THREE.Vector3(), sc = new THREE.Vector3(), col = new THREE.Color();
+
+const starPos = new Float32Array(1500);
+for (let i = 0; i < 500; i++) { v.randomDirection().multiplyScalar(12 + Math.random() * 15).toArray(starPos, i * 3); }
+const starGeo = new THREE.BufferGeometry(); starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({ color: 0x5577aa, size: 0.05 })));
+const floor = new THREE.GridHelper(8, 16, 0x135a77, 0x0a2436); scene.add(floor);
+
+// Plek van elke neuron: ringen om je heen, de antwoorden recht voor je
+const polar = (a, r, y) => ({ a, r, y });
+const RINGS = [[2.2, 0.35], [2.6, 0.9], [2.8, 2.7]];
+const nodes = SIZES.map((n, l) => Array.from({ length: n }, (_, i) => l < 3
+  ? polar((i + 0.5) / n * Math.PI * 2 - Math.PI, ...RINGS[l]) : polar((i - 1) * 0.4, 2.1, 1.5)));
+const toVec = (p, out) => out.set(Math.sin(p.a) * p.r, p.y, -Math.cos(p.a) * p.r);
+const along = (p, q, t, out) => { // langs de ring, nooit dwars door jou heen
+  let d = q.a - p.a; if (d > Math.PI) d -= 2 * Math.PI; if (d < -Math.PI) d += 2 * Math.PI;
+  const a = p.a + d * t, r = p.r + (q.r - p.r) * t;
+  return out.set(Math.sin(a) * r, p.y + (q.y - p.y) * t, -Math.cos(a) * r);
+};
+
+const edges = [];
+for (let l = 0; l < 3; l++) for (let i = 0; i < SIZES[l]; i++) for (let j = 0; j < SIZES[l + 1]; j++)
+  edges.push({ l, i, w: i * SIZES[l + 1] + j, p: nodes[l][i], q: nodes[l + 1][j], t: Math.random() });
+const SEG = 10, linePos = new Float32Array(edges.length * SEG * 6), lineCol = new Float32Array(linePos.length);
+edges.forEach((e, n) => { for (let s = 0; s < SEG; s++) for (let k = 0; k < 2; k++)
+  along(e.p, e.q, (s + k) / SEG, v).toArray(linePos, (n * SEG + s) * 6 + k * 3); });
+const lineGeo = new THREE.BufferGeometry();
+lineGeo.setAttribute('position', new THREE.BufferAttribute(linePos, 3));
+lineGeo.setAttribute('color', new THREE.BufferAttribute(lineCol, 3).setUsage(THREE.DynamicDrawUsage));
+scene.add(new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ vertexColors: true, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false })));
+
+const balls = (n, r, d) => {
+  const o = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(r, d), new THREE.MeshBasicMaterial(), n);
+  o.frustumCulled = false; for (let i = 0; i < n; i++) o.setColorAt(i, WHITE); scene.add(o); return o;
+};
+const pulses = balls(edges.length, 0.016, 0), allNodes = nodes.flat(), neurons = balls(allNodes.length, 0.06, 2), joints = balls(50, 0.008, 1);
+
+/* ---------- Tekst en knoppen ---------- */
+function board(w, h, px, sprite) {
+  const c = document.createElement('canvas'); c.width = px; c.height = Math.round(px * h / w);
+  const map = new THREE.CanvasTexture(c); map.colorSpace = THREE.SRGBColorSpace;
+  const o = sprite ? new THREE.Sprite(new THREE.SpriteMaterial({ map, depthWrite: false }))
+    : new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map, transparent: true, side: THREE.DoubleSide }));
+  if (sprite) o.scale.set(w, h, 1);
+  let old; scene.add(o);
+  o.userData.say = (lines, bg = null, fg = '#dff') => {
+    const key = lines + bg + fg; if (key === old) return; old = key;
+    const g = c.getContext('2d'), lh = c.height / lines.length;
+    g.clearRect(0, 0, c.width, c.height);
+    if (bg) { g.fillStyle = bg; g.beginPath(); g.roundRect(0, 0, c.width, c.height, 24); g.fill(); }
+    g.fillStyle = fg; g.textAlign = 'center'; g.textBaseline = 'middle';
+    lines.forEach((t, i) => { g.font = `bold ${Math.floor(lh * 0.62)}px sans-serif`; g.fillText(t, c.width / 2, lh * (i + 0.5), c.width - 30); });
+    map.needsUpdate = true;
+  };
+  return o;
+}
+INPUTS.forEach((t, i) => { const b = board(0.5, 0.09, 256, true); toVec(nodes[0][i], b.position).y -= 0.14; b.userData.say([t]); });
+const panel = board(1.6, 0.36, 1024); panel.position.set(0, 2.05, -2);
+const answers = NAMES.map((_, i) => { const b = board(0.78, 0.36, 512, true); toVec(nodes[3][i], b.position).y -= 0.33; return b; });
+
+const buttons = [...NAMES.map(n => 'LEER ' + n), 'WIS BREIN'].map((label, i) => {
+  const b = board(0.19, 0.1, 384), a = (i - 1.5) * 0.4;
+  b.position.set(Math.sin(a) * 0.55, 1.15, -Math.cos(a) * 0.55); b.rotation.set(-0.5, -a, 0, 'YXZ');
+  return Object.assign(b.userData, { label, hold: 0, wait: false, mesh: b });
+});
+
+let audio;
+function beep(f, d = 0.12) {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.frequency.value = f; g.gain.setValueAtTime(0.12, audio.currentTime); g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + d);
+  o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + d);
+}
+renderer.xr.addEventListener('sessionstart', () => { audio ??= new AudioContext(); audio.resume(); renderer.domElement.style.display = 'block'; });
+renderer.xr.addEventListener('sessionend', () => { renderer.domElement.style.display = 'none'; task = null; });
+
+/* ---------- Handen ---------- */
+const hands = [0, 1].map(() => ({ seen: false, p: Array.from({ length: 25 }, () => new THREE.Vector3()) }));
+let controllers = false;
+function readHands(frame) {
+  hands.forEach(h => h.seen = false); controllers = false;
+  const space = renderer.xr.getReferenceSpace();
+  for (const src of frame.session.inputSources) {
+    if (!src.hand) { controllers ||= src.targetRayMode === 'tracked-pointer'; continue; }
+    const h = hands[src.handedness === 'left' ? 0 : 1]; let i = 0, ok = true;
+    for (const joint of src.hand.values()) {
+      const pose = frame.getJointPose(joint, space);
+      if (!pose) { ok = false; break; }
+      h.p[i++].copy(pose.transform.position);
+    }
+    h.seen = ok && i === 25;
+  }
+}
+
+/* ---------- Spelverloop ---------- */
+let task = null, clockText = 0;
+function press(i) {
+  if (i === 3) { resetBrain(); beep(160, 0.4); return; }
+  task = { k: i, t: -3, n: 0, tick: 4 }; beep(700);
+}
+function update(dt) {
+  // De hand die het hoogst is, telt
+  const seen = hands.filter(h => h.seen).sort((a, b) => b.p[0].y - a.p[0].y);
+  const f = seen.length ? features(seen[0].p) : null;
+
+  // Knoppen aanraken met de top van je wijsvinger
+  buttons.forEach((b, i) => {
+    const touch = !task && hands.some(h => h.seen && h.p[9].distanceTo(b.mesh.position) < 0.06);
+    if (!touch) { b.hold = 0; b.wait = false; }
+    else if (!b.wait) { b.hold += dt; if (b.hold > (i === 3 ? 1.5 : 0.08)) { b.wait = true; press(i); } }
+    b.say(i === 3 && b.hold && !b.wait ? ['HOU VAST'] : b.label === 'WIS BREIN' ? ['WIS', 'BREIN'] : ['LEER', NAMES[i]],
+      touch || (task && task.k === i) ? '#1fd6ee' : i === 3 ? '#5a1f1f' : '#0d3b52', touch || (task && task.k === i) ? '#021018' : '#fff');
+  });
+
+  if (task) {
+    task.t += dt;
+    const left = Math.ceil(-task.t);
+    if (task.t < 0 && left < task.tick) { task.tick = left; beep(440); }
+    if (task.t >= 0 && f && task.t < 3) { samples[task.k].push(f); task.n++; if (samples[task.k].length > 400) samples[task.k].shift(); }
+    if (task.t >= 3) { if (task.n > 20) { budget = 700; beep(900, 0.3); } else beep(160, 0.4); task = null; }
+  }
+  // Leren, een paar stapjes per beeld zodat je het ziet gebeuren
+  if (budget > 0) for (let s = 0; s < 2; s++, budget--) trainStep();
+
+  acts = forward(f || new Float32Array(9));
+  draw(dt, !!f);
+
+  clockText -= dt; if (clockText > 0) return; clockText = 0.15;
+  const out = acts[3], best = out.indexOf(Math.max(...out)), taught = samples.filter(s => s.length).length;
+  let a, b2 = loss === null ? 'Fout: nog niet gemeten' : `Fout: ${loss.toFixed(2)} (lager is beter)`;
+  if (task) {
+    a = task.t < 0 ? `Maak: ${NAMES[task.k]} over ${Math.ceil(-task.t)}` : `Hou vast: ${NAMES[task.k]} ${Math.ceil(3 - task.t)}`;
+    b2 = f ? 'Beweeg en draai je hand rustig' : 'Ik zie je hand niet';
+  } else if (budget > 0) a = 'Ik ben aan het leren...';
+  else if (controllers && !f) { a = 'Leg je controllers neer'; b2 = 'Dit brein leert van je blote handen'; }
+  else if (!f) { a = 'Ik zie je hand niet'; b2 = 'Hou je hand voor je bril'; }
+  else if (!taught) { a = 'Ik weet nog niets, ik gok maar wat'; b2 = 'Tik op een LEER knop voor je'; }
+  else if (taught < 3) { a = 'Leer mij ook: ' + NAMES.filter((_, i) => !samples[i].length).join(' en '); }
+  else a = out[best] < 0.7 ? 'Ik twijfel...' : `Ik denk: ${NAMES[best]}`;
+  panel.userData.say([a, b2], '#071a28');
+  answers.forEach((s, i) => s.userData.say([NAMES[i], f ? Math.round(out[i] * 100) + '%' : '...', samples[i].length + ' voorbeelden'],
+    null, f && taught === 3 && i === best && out[i] >= 0.7 ? '#7dff9a' : '#bfe'));
+}
+
+function draw(dt, live) {
+  edges.forEach((e, n) => {
+    const w = W[e.l][e.w], sig = live ? acts[e.l][e.i] * w : 0;
+    // Dikke verbinding = fel. Blauw duwt omhoog, oranje remt af.
+    col.copy(w > 0 ? CYAN : ORANGE).multiplyScalar(Math.min(0.75, 0.04 + Math.abs(w) * 0.12 + Math.abs(sig) * 0.35));
+    for (let k = n * SEG * 6, end = k + SEG * 6; k < end; k += 3) { lineCol[k] = col.r; lineCol[k + 1] = col.g; lineCol[k + 2] = col.b; }
+    // Tijdens het leren lopen de lichtjes terug: de fout gaat achteruit door het brein
+    e.t = (e.t + dt * (budget > 0 ? -1.2 : 0.45) + 1) % 1;
+    const s = budget > 0 ? 0.9 : Math.min(1.5, Math.abs(sig) * 1.6);
+    pulses.setMatrixAt(n, m4.compose(along(e.p, e.q, e.t, v), q0, sc.setScalar(s > 0.15 ? s : 0)));
+    pulses.setColorAt(n, budget > 0 ? WHITE : sig > 0 ? CYAN : ORANGE);
+  });
+  lineGeo.attributes.color.needsUpdate = pulses.instanceMatrix.needsUpdate = pulses.instanceColor.needsUpdate = true;
+  let n = 0;
+  acts.forEach((layer, l) => layer.forEach((a, i) => {
+    const s = Math.min(1, Math.abs(a));
+    neurons.setMatrixAt(n, m4.compose(toVec(nodes[l][i], v), q0, sc.setScalar((l === 3 ? 1.3 : 0.7) + (live ? s * 0.8 : 0))));
+    neurons.setColorAt(n++, col.copy(a >= 0 ? CYAN : ORANGE).multiplyScalar(live ? 0.25 + 0.75 * s : 0.2));
+  }));
+  neurons.instanceMatrix.needsUpdate = neurons.instanceColor.needsUpdate = true;
+  hands.forEach((h, k) => h.p.forEach((p, i) => {
+    joints.setMatrixAt(k * 25 + i, m4.compose(p, q0, sc.setScalar(h.seen ? 1 : 0)));
+    joints.setColorAt(k * 25 + i, TIPS.includes(i) ? CYAN : WHITE);
+  }));
+  joints.instanceMatrix.needsUpdate = joints.instanceColor.needsUpdate = true;
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop((_, frame) => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  if (!frame) return;
+  readHands(frame); update(dt); renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
